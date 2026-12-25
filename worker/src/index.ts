@@ -2,7 +2,8 @@ import type { DocumentSummary, Env, PublicEnv } from "./contracts";
 import { createCatalog } from "./catalog";
 import { createDocuments, isUploadId, type Documents } from "./documents";
 import { extractText } from "./extract";
-import { renderDocument } from "./preview";
+import { renderDocument, renderFolderFile } from "./preview";
+import { InvalidFolder, readFolder } from "./page-folders";
 import { catalogAssets } from "./ui";
 import { createLibraryIndex, type LibraryDependencies } from "./library-index";
 import { createInvocationResources } from "./invocation-budget";
@@ -65,6 +66,21 @@ async function publicFetch(request: Request, env: PublicEnv, documents: Document
       },
     });
   }
+  if (path.startsWith("pages/") && (request.method === "GET" || request.method === "PUT")) {
+    const id = path.slice("pages/".length);
+    const headers = { "Cache-Control": "no-store" };
+    if (!isUploadId(id)) return new Response("Not found", { status: 404, headers });
+    if (!(await isAuthorized(request, env.AUTH_TOKEN))) return new Response("Unauthorized", { status: 401, headers });
+    try {
+      if (request.method === "GET") return Response.json({ version: 1, ...await documents.folderStatus(id) }, { headers });
+      const document = await writes().publishFolder(id, await readFolder(request));
+      return document ? Response.json({ id, url: document.publicUrl }, { headers })
+        : new Response("ID taken", { status: 409, headers });
+    } catch (error) {
+      if (error instanceof InvalidFolder) return new Response(error.message, { status: error.status, headers });
+      return new Response("Storage error", { status: 500, headers });
+    }
+  }
   const upload = request.method === "PUT" && path === "upload";
   const deletion = request.method === "DELETE" && path.startsWith("upload/");
   const updating = request.method === "PUT" && path.startsWith("upload/");
@@ -108,15 +124,25 @@ async function publicFetch(request: Request, env: PublicEnv, documents: Document
   }
   if (request.method === "GET" && !path) return new Response("docs — document sharing");
   if (request.method !== "GET" || !path) return new Response("Not found", { status: 404 });
-  const [id, variant, ...rest] = path.split("/");
-  if (!isUploadId(id) || rest.length || (variant && variant !== "raw" && variant !== "download")) {
-    return new Response("Not found", { status: 404 });
-  }
+  const id = path.split("/", 1)[0];
+  if (!isUploadId(id)) return new Response("Not found", { status: 404 });
+  const variant = path.slice(id.length + 1);
   try {
     const document = await documents.resolve(id);
-    return document
-      ? await renderDocument(document, variant === "raw" || variant === "download" ? variant : "page", request)
-      : new Response("Not found", { status: 404 });
+    if (!document) return new Response("Not found", { status: 404 });
+    if (document.folderFile && path === id) {
+      return new Response(null, { status: 302, headers: {
+        Location: `${document.summary.publicUrl}/${new URL(request.url).search}`, "Cache-Control": "no-store",
+      } });
+    }
+    if (variant === "" || variant === "raw" || variant === "download") {
+      return await renderDocument(document, variant || "page", request);
+    }
+    let name: string;
+    try { name = decodeURIComponent(variant); } catch { return new Response("Not found", { status: 404 }); }
+    const file = await document.folderFile?.(name);
+    if (!file) return new Response("Not found", { status: 404 });
+    return file === "html" ? await renderDocument(document, "page", request) : await renderFolderFile(file, request);
   } catch {
     return new Response("Storage error", { status: 500 });
   }

@@ -1,4 +1,5 @@
 import type { CatalogPage, DocumentSummary, FileKind, UploadId } from "./contracts";
+import { resolveFolderFile, type FolderFile, type FolderInput } from "./page-folders";
 
 /** Server-only object identity. Never serialize keys into catalog JSON or accept them from clients. */
 export interface ObjectRef {
@@ -10,6 +11,8 @@ export interface ObjectRef {
 }
 export interface ResolvedDocument {
   summary: DocumentSummary;
+  /** Only folders expose named paths. The page alias still uses the version-checked primary. */
+  folderFile?(path: string): Promise<FolderFile | "html" | null>;
   objects: readonly ObjectRef[]; // Lexicographic order; first is the legacy primary object.
   /** Open the primary once; null means removed, a changed version throws. Caller consumes/cancels it. */
   openBody(options?: { range?: R2Range; maxBytes?: number }): Promise<R2ObjectBody | null>;
@@ -26,6 +29,8 @@ export interface DocumentInput {
 }
 export type UpdateResult = { status: "updated"; document: DocumentSummary }
   | { status: "not-found" | "changed" };
+export type FolderStatus = { state: "open" | "taken" }
+  | { state: "published"; id: UploadId; digest: string; url: string };
 
 /** Owns R2 key resolution and mutation. Native R2 is the external dependency, replaced only in tests.
  * Create streams must have a known length, as required by native R2 (pass the original Request.body).
@@ -41,6 +46,8 @@ export type UpdateResult = { status: "updated"; document: DocumentSummary }
  */
 export interface Documents {
   create(input: DocumentInput): Promise<DocumentSummary>;
+  folderStatus(id: UploadId): Promise<FolderStatus>;
+  publishFolder(id: UploadId, input: FolderInput): Promise<DocumentSummary | null>;
   update(id: UploadId, input: Omit<DocumentInput, "title"> & { title?: string }): Promise<UpdateResult>;
   page(cursor?: string): Promise<CatalogPage>;
   resolve(id: UploadId): Promise<ResolvedDocument | null>;
@@ -56,6 +63,7 @@ const MAX_DOCUMENT_OBJECTS = 10_000;
 const MAX_PREFIX_PAGES = 128;
 const METADATA: ("customMetadata" | "httpMetadata")[] = ["customMetadata", "httpMetadata"];
 const reservationKey = (id: UploadId) => `__docs_internal/reservations/${id}`;
+const packKey = (id: UploadId) => `__docs_internal/pages/${id}`;
 const absentOnly = () => ({ onlyIf: new Headers({ "If-None-Match": "*" }) });
 const revisionKey = (id: UploadId, revision: string) => `__docs_internal/revisions/${id}/${revision}`;
 type DocumentObject = Pick<R2Object, "key" | "version" | "etag" | "size" | "uploaded" | "customMetadata" | "httpMetadata">;
@@ -177,13 +185,77 @@ export function createDocuments(bucket: R2Bucket, publicOrigin: string): Documen
     for (let offset = 0; offset < keys.length; offset += 1000) await bucket.delete(keys.slice(offset, offset + 1000));
   }
 
+  // Pack bytes belong to the HTML but never count as a second catalog object. Capture
+  // them in the same cleanup batch, keeping both permanent markers and claims intact.
+  function payloadKeys(id: UploadId, owned: R2Object[], state: Publication): string[] {
+    const keys = owned.filter((item) => item.key !== `${id}/`).map((item) => item.key);
+    if (owned.some((item) => item.customMetadata?.docsManifestLength)) keys.unshift(packKey(id));
+    if (state.kind !== "legacy" && state.revision) keys.push(revisionKey(id, state.revision));
+    return keys;
+  }
+
   async function discard(keys: string[]): Promise<void> {
     // Publication already decided the result. Cleanup failure must not report an update as
     // failed after its new bytes became public; retained obsolete bytes have no public route.
     try { await deleteObjects(keys); } catch { /* Best-effort reclamation of immutable objects. */ }
   }
 
+  /** A folder owns exactly one legacy-style HTML object. Markers (including updates),
+   * CLI reservations and ambiguous prefixes are taken. A partial folder has a claim
+   * but no HTML yet, so the original client can still resume after losing its connection.
+   */
+  async function folderOwner(id: UploadId) {
+    if (!isUploadId(id)) return null;
+    const listed = await bucket.list({ prefix: `${id}/`, limit: 2, ...{ include: METADATA } });
+    if (listed.truncated || listed.objects.length > 1) return null;
+    const html = listed.objects[0];
+    if (html && !html.customMetadata?.docsManifestLength) return null;
+    const claim = await bucket.head(reservationKey(id));
+    const digest = claim?.customMetadata?.digest;
+    if (claim && (claim.customMetadata?.purpose !== "upload" || !digest)) return null;
+    if (html && (!claim || html.customMetadata?.docsReservation !== claim.version)) return null;
+    return { claim, digest, html };
+  }
+
   return {
+    async folderStatus(id) {
+      const owner = await folderOwner(id);
+      if (!owner) return { state: "taken" };
+      if (!owner.html || !owner.digest) return { state: "open" };
+      return { state: "published", id, digest: owner.digest, url: `${publicOrigin}/${id}` };
+    },
+    async publishFolder(id, input) {
+      const owner = await folderOwner(id);
+      const digest = input.pageHash + "." + input.packHash;
+      if (!owner || owner.digest && owner.digest !== digest) return null;
+      if (owner.html) return summarize(id, [owner.html], publicOrigin);
+      // Two fresh sends may both observe an open ID. Re-read the winner after a
+      // failed conditional claim and only let identical bytes share its pack key.
+      const claim = owner.claim ?? await bucket.put(reservationKey(id), "", {
+        ...absentOnly(), customMetadata: { purpose: "upload", digest },
+      }) ?? await bucket.head(reservationKey(id));
+      if (claim?.customMetadata?.purpose !== "upload" || claim.customMetadata.digest !== digest) return null;
+      await input.writePack(bucket, packKey(id));
+      // Only the HTML makes the folder public. Keep the upload reservation version on
+      // that one object so even an older catalog can verify a reviewed deletion.
+      const { page, title } = input.manifest;
+      const filename = page.path.replace(/[^\w.\-]/g, "_");
+      const object = await bucket.put(`${id}/${filename}`, input.html, {
+        ...absentOnly(), sha256: input.pageHash,
+        customMetadata: { filename, contentType: page.type, docName: title,
+          docsReservation: claim.version, docsManifestLength: String(input.manifestLength) },
+      });
+      // A competing identical send may have won the HTML write. A concurrent
+      // update or delete can also have reclaimed it while the pack was streaming.
+      // The permanent marker wins even if this write recreated the legacy key.
+      const current = await ownedObjects(id, true);
+      if (current.some((item) => item.key === `${id}/`)) {
+        await discard([packKey(id), ...(object ? [object.key] : [])]);
+        return null;
+      }
+      if (current.length !== 1 || current[0].customMetadata?.docsReservation !== claim.version) return null;
+      return summarize(id, current, publicOrigin);
+    },
     async create(input) {
       const { id, reservation } = await reserveUpload();
       const filename = input.filename.replace(/[^\w.\-]/g, "_") || "file";
@@ -218,8 +290,7 @@ export function createDocuments(bucket: R2Bucket, publicOrigin: string): Documen
         await discard([key]);
         return { status: "changed" };
       }
-      await discard([...owned.filter((item) => item.key !== `${id}/`).map((item) => item.key),
-        ...(current.kind === "active" ? [current.objects[0].key] : [])]);
+      await discard(payloadKeys(id, owned, current));
       return { status: "updated", document: await summarize(id, [object], publicOrigin, metadata) };
     },
     async page(cursor) {
@@ -260,9 +331,11 @@ export function createDocuments(bucket: R2Bucket, publicOrigin: string): Documen
       const objects = state.objects;
       const summary = await summarize(id, objects, publicOrigin);
       const primary = objects[0];
+      const manifestLength = Number(primary.customMetadata?.docsManifestLength);
       let opened = false;
       return {
         summary,
+        folderFile: manifestLength ? (path) => resolveFolderFile(bucket, packKey(id), manifestLength, path) : undefined,
         objects: objects.map((object) => ({
           key: object.key, version: object.version, etag: object.etag,
           sizeBytes: object.size, uploadedAt: object.uploaded.toISOString(),
@@ -294,12 +367,26 @@ export function createDocuments(bucket: R2Bucket, publicOrigin: string): Documen
       if (expectedVersion !== undefined && !/^[a-f0-9]{64}$/.test(expectedVersion)) return { status: "changed", deletedObjectCount: 0 };
       const reviewed = expectedVersion !== undefined;
       const owned = await ownedObjects(id, true);
+      // Bearer removal finalizes a permanent index tombstone even on 404. Mirror it
+      // in R2 even before the folder's claim arrives, or a delayed client can publish
+      // an unlisted page. Leave pending CLI writers and version-bound reviews alone.
+      if (!reviewed && owned.length === 0) {
+        const claim = await bucket.head(reservationKey(id));
+        if (!claim || claim.customMetadata?.digest) {
+          if (!await publish(id, null, { state: "deleted", revision: null })) {
+            return { status: "changed", deletedObjectCount: 0 };
+          }
+          // The HTML might have appeared between the initial list and the marker.
+          const late = (await ownedObjects(id, true)).filter((item) => item.customMetadata?.docsManifestLength);
+          if (claim || late.length) await deleteObjects([packKey(id), ...late.map((item) => item.key)]);
+        }
+        return { status: "not-found", deletedObjectCount: 0 };
+      }
       const state = publication(id, owned);
       if (state.kind === "deleted") {
         // Retrying an interrupted deletion finishes captured legacy-byte cleanup without ever
         // releasing the tombstone or making this ID publishable again.
-        await deleteObjects([...owned.filter((object) => object.key !== `${id}/`).map((object) => object.key),
-          ...(state.revision ? [revisionKey(id, state.revision)] : [])]);
+        await deleteObjects(payloadKeys(id, owned, state));
         return { status: "not-found", deletedObjectCount: 0 };
       }
       const objects = state.objects;
@@ -333,8 +420,7 @@ export function createDocuments(bucket: R2Bucket, publicOrigin: string): Documen
       }
       // Freeze every key before the first batch. Listing while deleting can shift cursor pages
       // and skip owned objects. Private claims live outside this prefix and survive every removal.
-      await deleteObjects([...owned.filter((object) => object.key !== `${id}/`).map((object) => object.key),
-        ...(state.kind === "active" ? [objects[0].key] : [])]);
+      await deleteObjects(payloadKeys(id, owned, state));
       return { status: "deleted", deletedObjectCount: objects.length };
     },
   };

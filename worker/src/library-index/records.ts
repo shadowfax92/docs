@@ -267,6 +267,12 @@ export function createLibraryRecords(deps: LibraryDependencies): LibraryRecords 
 
   const records: LibraryRecords = {
     documents: {
+      folderStatus: (id) => deps.documents.folderStatus(id),
+      async publishFolder(id, input) {
+        const summary = await deps.documents.publishFolder(id, input);
+        if (summary) await upkeep(summary);
+        return summary;
+      },
       async create(input) {
         const summary = await deps.documents.create(input);
         await upkeep(summary);
