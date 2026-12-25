@@ -1,6 +1,7 @@
 import MarkdownIt from "markdown-it";
 import { docxText, DOCX_SOURCE_LIMIT, DocumentTextFailure } from "./document-text";
 import type { DocumentSummary } from "./contracts";
+import type { FolderFile } from "./page-folders";
 import type { ResolvedDocument } from "./documents";
 import { enhanceHtml } from "./vim";
 
@@ -23,7 +24,8 @@ export async function renderDocument(
   variant: "page" | "raw" | "download",
   request: Request,
 ): Promise<Response> {
-  if (variant !== "page") return originalResponse(doc, variant, request);
+  // Folder HTML may depend on its original script and style bytes. Never inject Vim.
+  if (doc.folderFile || variant !== "page") return originalResponse(doc, variant, request);
   const format = formatOf(doc.summary.filename, doc.summary.mime);
   const primary = doc.objects[0];
   const identity = { id: doc.summary.id, title: doc.summary.title, publicUrl: doc.summary.publicUrl };
@@ -170,16 +172,28 @@ function missingResponse(): Response {
 /** Original bytes never pass through enhanceHtml or a text decoder. Even a conditional hit
  * opens the version-checked body before returning 304, so a delete between resolve/open is 404.
  */
-async function originalResponse(doc: ResolvedDocument, variant: "raw" | "download", request: Request): Promise<Response> {
+async function originalResponse(doc: ResolvedDocument, variant: "page" | "raw" | "download", request: Request): Promise<Response> {
   const primary = doc.objects[0];
-  const etag = `"${primary.etag}"`;
+  const mime = doc.folderFile ? doc.summary.mime : originalMime(doc.summary.filename, doc.summary.mime);
   const headers = publicHeaders();
-  headers.set("Content-Type", originalMime(doc.summary.filename, doc.summary.mime));
   headers.set("Content-Disposition", contentDisposition(variant === "download" ? "attachment" : "inline", doc.summary.filename));
+  if (mime === "image/svg+xml") headers.set("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'");
+  return streamOriginal({ ...primary, mime, async open(range) {
+    return (await doc.openBody(range ? { range } : undefined))?.body ?? null;
+  } }, request, headers, !!doc.folderFile);
+}
+
+export function renderFolderFile(file: FolderFile, request: Request): Promise<Response> {
+  return streamOriginal(file, request, publicHeaders(), true);
+}
+
+async function streamOriginal(primary: FolderFile, request: Request, headers: Headers, folder: boolean): Promise<Response> {
+  const etag = `"${primary.etag}"`;
+  if (folder) headers.set("Cache-Control", "public, max-age=0, must-revalidate, no-transform");
+  headers.set("Content-Type", primary.mime);
   headers.set("ETag", etag);
   headers.set("Last-Modified", new Date(primary.uploadedAt).toUTCString());
   headers.set("Accept-Ranges", "bytes");
-  if (originalMime(doc.summary.filename, doc.summary.mime) === "image/svg+xml") headers.set("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'");
   const conditional = request.headers.get("If-None-Match");
   const unchanged = conditional !== null && conditional.split(",").some((tag) => tag.trim() === "*" || tag.trim().replace(/^W\//, "") === etag);
   const ifRange = request.headers.get("If-Range");
@@ -187,9 +201,9 @@ async function originalResponse(doc: ResolvedDocument, variant: "raw" | "downloa
   // A weak tag cannot validate a byte range. Mismatch returns the complete representation.
   const range = !ifRange || ifRange === etag ? parseRange(request.headers.get("Range"), primary.sizeBytes) : null;
   const noBody = unchanged || range === "unsatisfiable" || request.method === "HEAD";
-  const obj = await doc.openBody(primary.sizeBytes === 0 ? undefined : noBody ? { maxBytes: 1 } : range ? { range } : undefined);
-  if (!obj) return missingResponse();
-  if (noBody) await obj.body.cancel();
+  const body = await primary.open(primary.sizeBytes === 0 ? undefined : noBody ? { offset: 0, length: 1 } : range || undefined);
+  if (!body) return missingResponse();
+  if (noBody) await body.cancel();
   if (unchanged) return new Response(null, { status: 304, headers });
   if (range === "unsatisfiable") {
     headers.set("Content-Range", `bytes */${primary.sizeBytes}`);
@@ -199,7 +213,7 @@ async function originalResponse(doc: ResolvedDocument, variant: "raw" | "downloa
     headers.set("Content-Range", `bytes ${range.offset}-${range.offset + range.length - 1}/${primary.sizeBytes}`);
     headers.set("Content-Length", String(range.length));
   } else headers.set("Content-Length", String(primary.sizeBytes));
-  return new Response(request.method === "HEAD" ? null : obj.body, { status: range ? 206 : 200, headers });
+  return new Response(request.method === "HEAD" ? null : body, { status: range ? 206 : 200, headers });
 }
 
 /** Single byte ranges are streamed by R2. Malformed/multipart/unknown units fall back to 200;

@@ -246,6 +246,90 @@ support once updates or deletions have used this protocol.
 
 A successful deletion makes subsequent requests return `404 Not Found`, including conditional requests with an old ETag. Fresh public responses use `public, max-age=0, must-revalidate`; generated pages have no source-derived ETag. Open tabs, downloaded copies, and old responses cached under the former one-year immutable policy cannot be remotely revoked.
 
+## Publish an HTML page with its files
+
+Clients can send a snapshot to the public Worker with one `PUT /pages/<id>`.
+The Worker serves the exact HTML and every included file, including scripts and
+files loaded dynamically. Anyone with the link can read them. Check the whole
+folder before sending it. The Worker adds no Vim controls to these pages.
+Ordinary `docs upload` links keep their existing previews and `--folder` still
+produces a ZIP.
+
+Choose eight random characters from `[A-Za-z0-9]` with a secure random source.
+Save the ID and digest before sending. Both methods require the existing
+`Authorization: Bearer <token>` header and return uncached responses.
+
+1. Ask with `GET /pages/<id>`. A version 1 JSON response has `state` set to
+   `open`, `published` or `taken`. A published response includes `id`, `url` and
+   `digest`. Reuse that link if the digest matches. Choose a fresh ID for a
+   different snapshot, CLI document or deleted ID. A 401 means authentication
+   failed. If the route returns 404 or lacks `version: 1`, upgrade the Worker
+   before sending anything.
+2. For an open ID, send the HTML bytes, UTF-8 JSON manifest and file bytes in
+   manifest order, with no separators. Include these headers on the PUT.
+
+   | Header | Value |
+   | --- | --- |
+   | `Content-Type` | `application/octet-stream` |
+   | `Content-Length` | Total bytes, at most 50 MiB |
+   | `X-Page-Length` | HTML bytes, at most 8 MiB |
+   | `X-Manifest-Length` | JSON bytes, at most 256 KiB |
+   | `X-Page-SHA256` | Hex SHA-256 of the HTML |
+   | `X-Pack-SHA256` | Hex SHA-256 of the manifest followed by all file bytes |
+
+   A manifest for a page with one stylesheet looks like this.
+
+   ```json
+   {
+     "version": 1,
+     "title": "Example",
+     "page": {"path": "index.html", "type": "text/html; charset=utf-8"},
+     "files": [{"path": "css/site.css", "type": "text/css", "length": 24}]
+   }
+   ```
+
+   Include up to 500 files. Each relative path is at most 512 UTF-8 bytes
+   and must be unique after Unicode NFC normalization. Use forward slashes.
+   Empty or dot-prefixed segments, backslashes, control characters and the
+   top-level names `raw` and `download` are reserved or invalid.
+3. A successful PUT returns 200 with `id` and `url`. The digest is the two
+   SHA-256 values in page, pack order, joined by a period. Matching retries
+   share a link even if they overlap. On a lost response, ask again. An
+   interrupted send can leave an open ID reserved for that digest. A 409
+   means the ID is unavailable for this request. Use a new ID. Correct bad
+   framing or manifest data (400), missing length (411) or exceeded limits
+   (413) before retrying. On storage or checksum failure (500), check status
+   and retry the original bytes and digest.
+
+`GET /<id>` redirects to `/<id>/` with the query intact so relative URLs work.
+The slash URL, named HTML path, `/raw` and `/download` all serve the original
+HTML. Named files use their manifest types. Lookup tries the exact NFC name
+first, then a unique case-insensitive match. Missing or ambiguous paths return
+404. Responses support ETag revalidation and single byte ranges and carry
+`nosniff` and `Cache-Control: public, max-age=0, must-revalidate, no-transform`.
+
+### Storage and rollout
+
+The permanent `__docs_internal/reservations/<id>` claim includes the digest.
+R2 checks both hashes. The Worker streams the manifest and assets into one
+private object at `__docs_internal/pages/<id>`. It publishes the HTML last at
+`<id>/<cleaned filename>`, with `docsReservation` and `docsManifestLength`
+metadata. The catalog lists one document and searches its HTML. Both catalog
+deletion and `docs delete` reclaim the folder. `docs update` replaces it with
+an ordinary CLI document and reclaims the private object. A failed send can
+leave an unreachable private object until the upload is retried. A bearer
+delete retires the ID even when it arrives before publication and returns 404.
+
+No migration is needed for page folders. After merging, the operator can
+run `npm ci`, inspect `npm run deploy:all -- --plan`, then run
+`npm run deploy:all` in `worker/`. If either role predates stable URL updates,
+follow the **first rollout of update support** instructions above first.
+Existing clients keep working. An older marker-aware catalog can list,
+search and delete the HTML but leaves the private object unreachable.
+Rolling the public Worker back to a marker-aware release without page folders
+keeps the HTML link available with the usual Vim behavior. Its other files
+become available again when the Worker is upgraded.
+
 ## Preview and search capabilities
 
 The public origin serves documents and bearer uploads/updates/deletes. The separate catalog
@@ -256,7 +340,8 @@ stateless credentials expire after 12 hours or password/key rotation.
 
 | Input | Public page | Catalog body search |
 | --- | --- | --- |
-| HTML | Authored scripts/forms/styles plus default offline vim-html | Static visible text; scripts/styles/template/noscript excluded |
+| CLI HTML | Authored scripts/forms/styles plus default offline vim-html | Static visible text; scripts/styles/template/noscript excluded |
+| Page folder | Original HTML and relative files, no injected controls | Static visible text of the HTML |
 | Already built vim-html | Original runtime/config/comment identity stays single | Same bounded static extraction |
 | Markdown | Self-hosted renderer, HTML disabled, safe links | UTF-8 source text |
 | UTF-8 text/code/log/XML | Escaped lines, anchors and wrap control | Source text |

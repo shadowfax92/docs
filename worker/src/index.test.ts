@@ -36,6 +36,7 @@ class FakeBucket {
   constructor(private readonly pages: Record<string, ListedPage>) {}
 
   put(...args: Parameters<MemoryBucket["put"]>) { return this.publications.put(...args); }
+  head(key: string) { return this.publications.head(key); }
 
   async list(options: { prefix?: string; cursor?: string }): Promise<ListedPage> {
     this.listCalls.push(options);
@@ -460,4 +461,17 @@ describe("Documents and trusted asset interfaces", () => {
       expect(catalogAssets(path)).toBeNull();
     }
   });
+});
+
+it("refuses missing or oversized whole folder lengths before reading any body or accessing R2", async () => {
+  const bucket = new FakeBucket({});
+  for (const [size, status] of [[null, 411], [String(50 * 1024 * 1024 + 1), 413]] as const) {
+    const headers = new Headers({ Authorization: "Bearer secret", "Content-Type": "application/octet-stream" });
+    if (size) headers.set("Content-Length", size);
+    const response = await worker.fetch(new Request("https://docs.example/pages/" + uploadId, {
+      headers, method: "PUT", body: "unread",
+    }), environment(bucket));
+    expect(response.status).toBe(status);
+  }
+  expect(bucket.listCalls).toEqual([]);
 });

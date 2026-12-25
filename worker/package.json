@@ -36,6 +36,7 @@
     "mammoth": "1.13.0",
     "markdown-it": "15.0.2",
     "re2js": "2.8.6",
+    "unicode-case-folding": "2.1.0",
     "unpdf": "1.8.1"
   }
 }
