@@ -17,6 +17,7 @@ export interface FolderInput {
   pageHash: string;
   packHash: string;
   manifestLength: number;
+  drainFiles(): Promise<void>;
   writePack(bucket: R2Bucket, key: string): Promise<void>;
 }
 
@@ -96,6 +97,9 @@ export async function readFolder(request: Request): Promise<FolderInput> {
   const manifest = parseManifest(json, length - pageLength - manifestLength);
   return {
     html, manifest, pageHash, packHash, manifestLength,
+    // A replay may need no storage writes. Still consume the bounded tail with
+    // backpressure so a client writing a large body can read the final HTTP status.
+    drainFiles: () => body.pipeTo(new WritableStream()),
     async writePack(bucket, key) {
       // R2 needs a known length and consumes concurrently with the producer. Hand the
       // remaining native request stream straight to the writer with backpressure.

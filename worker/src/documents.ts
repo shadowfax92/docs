@@ -227,14 +227,22 @@ export function createDocuments(bucket: R2Bucket, publicOrigin: string): Documen
     async publishFolder(id, input) {
       const owner = await folderOwner(id);
       const digest = input.pageHash + "." + input.packHash;
-      if (!owner || owner.digest && owner.digest !== digest) return null;
-      if (owner.html) return summarize(id, [owner.html], publicOrigin);
+      if (!owner || owner.html || owner.digest && owner.digest !== digest) {
+        await input.drainFiles();
+        if (!owner?.html || owner.digest !== digest) return null;
+        // A delete or update can win while a large replay drains.
+        const current = await folderOwner(id);
+        return current?.html && current.digest === digest ? summarize(id, [current.html], publicOrigin) : null;
+      }
       // Two fresh sends may both observe an open ID. Re-read the winner after a
       // failed conditional claim and only let identical bytes share its pack key.
       const claim = owner.claim ?? await bucket.put(reservationKey(id), "", {
         ...absentOnly(), customMetadata: { purpose: "upload", digest },
       }) ?? await bucket.head(reservationKey(id));
-      if (claim?.customMetadata?.purpose !== "upload" || claim.customMetadata.digest !== digest) return null;
+      if (claim?.customMetadata?.purpose !== "upload" || claim.customMetadata.digest !== digest) {
+        await input.drainFiles();
+        return null;
+      }
       await input.writePack(bucket, packKey(id));
       // Only the HTML makes the folder public. Keep the upload reservation version on
       // that one object so even an older catalog can verify a reviewed deletion.

@@ -314,10 +314,15 @@ it("streams exactly 50 MiB and serves file 500 within one invocation's operation
     const headers = { ...auth, "Content-Type": "application/octet-stream", "Content-Length": String(total),
       "X-Page-Length": String(page.length), "X-Manifest-Length": String(json.length),
       "X-Page-SHA256": await sha256(page), "X-Pack-SHA256": hash.digest("hex") };
+    let sent = 0;
     async function* stream() {
+      sent = 0;
       yield page;
       yield json;
-      for (let i = 0; i < length; i += chunk.length) yield chunk;
+      for (let i = 0; i < length; i += chunk.length) {
+        sent += chunk.length;
+        yield chunk;
+      }
     }
     const response = await fixture.runtime.dispatchFetch(endpoint, { method: "PUT", headers, body: stream(), duplex: "half" });
     expect(response.status).toBe(200);
@@ -326,6 +331,7 @@ it("streams exactly 50 MiB and serves file 500 within one invocation's operation
     const retry = await fixture.runtime.dispatchFetch(endpoint, { method: "PUT", headers, body: stream(), duplex: "half" });
     expect(retry.status).toBe(200);
     expect(await retry.json()).toEqual({ id, url });
+    expect(sent).toBe(length); // An early 200 can break a client still writing the body.
     const last = await fixture.fetchPublic(new Request(url + "/" + path, { headers: { Range: "bytes=-4" } }));
     expect(last.status).toBe(206);
     expect(new Uint8Array(await last.arrayBuffer())).toEqual(new Uint8Array([165, 165, 165, 165]));
