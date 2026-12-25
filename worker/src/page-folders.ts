@@ -1,3 +1,5 @@
+import { caseFold } from "unicode-case-folding";
+
 /** The wire prefix is the only buffered part of a folder. The same manifest describes
  * the ranges in the private object, whose first byte is the first byte of that JSON.
  */
@@ -139,8 +141,10 @@ export async function resolveFolderFile(bucket: R2Bucket, key: string, manifestL
   const name = path.normalize("NFC");
   let match = entries.find((entry) => entry.path === name);
   if (!match) {
-    const lower = name.toLowerCase();
-    const candidates = entries.filter((entry) => entry.path.toLowerCase() === lower);
+    // Lowercasing depends on context (e.g. Greek final sigma). Fold both NFC names
+    // only after exact lookup so distinct stored spellings remain addressable.
+    const folded = caseFold(name);
+    const candidates = entries.filter((entry) => caseFold(entry.path) === folded);
     if (candidates.length !== 1) return null;
     match = candidates[0];
   }

@@ -150,6 +150,36 @@ it("serves each named file and revalidates and ranges within that file alone", a
   } finally { await fixture.dispose(); }
 });
 
+it.each([
+  { path: "χάρτης.png", aliases: ["ΧΆΡΤΗΣ.PNG", "ΧΑ\u0301ΡΤΗΣ.PNG"] },
+  { path: "Straße.png", aliases: ["STRASSE.PNG"] },
+])("folds Unicode names for a unique match after NFC normalization of $path", async ({ path, aliases }) => {
+  const fixture = await nativeHttp();
+  try {
+    const files = [{ path, type: "image/png", length: 1 }];
+    const upload = await uploadParts(html, encoder.encode(JSON.stringify({ ...manifest, files })), [encoder.encode("a")]);
+    expect((await fixture.fetchPublic(upload.put())).status).toBe(200);
+    for (const name of [path, ...aliases]) {
+      const response = await fixture.fetchPublic(new Request(url + "/" + name));
+      expect(response.status, name).toBe(200);
+      expect(await response.text()).toBe("a");
+    }
+  } finally { await fixture.dispose(); }
+});
+
+it("keeps exact sigma spellings distinct and rejects an ambiguous folded lookup", async () => {
+  const fixture = await nativeHttp();
+  try {
+    const files = ["χάρτης.png", "χάρτησ.png"].map((path) => ({ path, type: "image/png", length: 1 }));
+    const upload = await uploadParts(html, encoder.encode(JSON.stringify({ ...manifest, files })), [encoder.encode("ab")]);
+    expect((await fixture.fetchPublic(upload.put())).status).toBe(200);
+    const get = (name: string) => fixture.fetchPublic(new Request(url + "/" + name));
+    expect(await (await get("χάρτης.png")).text()).toBe("a");
+    expect(await (await get("χάρτησ.png")).text()).toBe("b");
+    expect((await get("ΧΆΡΤΗΣ.PNG")).status).toBe(404);
+  } finally { await fixture.dispose(); }
+});
+
 it("prefers exact spelling, rejects ambiguous case matches and serves empty files", async () => {
   const fixture = await nativeHttp();
   try {
